@@ -152,7 +152,7 @@ impl PolarApp {
 }
 
 pub fn run() -> eframe::Result {
-    let icon = render_icon(256, Accent::Blue.color(false), false);
+    let icon = render_icon(256, crate::ui::mascot::ICON_SCARF, true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PolarCAD")

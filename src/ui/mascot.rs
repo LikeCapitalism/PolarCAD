@@ -52,6 +52,9 @@ pub enum Prim {
         fill: Option<Rgba>,
         stroke: Option<(f32, Rgba)>,
     },
+    /// Soft volume shading over an ellipse. Only the icon renderer draws
+    /// it; the small in-app bear stays flat like Prism's mascot.
+    Shade { c: [f32; 2], r: [f32; 2] },
 }
 
 pub struct Pose {
@@ -158,6 +161,7 @@ pub fn shapes(pose: &Pose) -> Vec<Prim> {
             fill: Some(FUR),
             stroke: Some((0.014, OUTLINE)),
         });
+        out.push(Prim::Shade { c: [x, 0.24], r: [0.108, 0.108] });
         out.push(ellipse([x, 0.25], [0.062, 0.062], INNER_EAR));
     }
 
@@ -169,6 +173,7 @@ pub fn shapes(pose: &Pose) -> Vec<Prim> {
         stroke: Some((0.014, OUTLINE)),
     });
     out.push(ellipse([0.485, 0.5], [0.36, 0.3], FUR));
+    out.push(Prim::Shade { c: [0.5, 0.52], r: [0.378, 0.328] });
 
     // Scarf: a thick band hugging the bottom of the head, with a knot and
     // a tail hanging down on the right.
@@ -377,6 +382,7 @@ pub fn paint_prims(painter: &egui::Painter, rect: Rect, lift: f32, prims: &[Prim
                     painter.add(Shape::line(pts, stroke));
                 }
             }
+            Prim::Shade { .. } => {}
         }
     }
 }
@@ -428,6 +434,32 @@ pub fn render_skia(pixmap: &mut tiny_skia::Pixmap, x: f32, y: f32, size: f32, pr
                 let Some(path) = pb.finish() else { continue };
                 (path, *fill, *stroke)
             }
+            Prim::Shade { c, r } => {
+                let (cx, cy) = map(*c);
+                let (rx, ry) = (r[0] * size, r[1] * size);
+                let Some(path) = tiny_skia::Rect::from_xywh(cx - rx, cy - ry, rx * 2.0, ry * 2.0).and_then(PathBuilder::from_oval) else {
+                    continue;
+                };
+                // Light from the top left: clear there, cool blue-grey toward
+                // the bottom right edge.
+                let shader = tiny_skia::RadialGradient::new(
+                    tiny_skia::Point::from_xy(cx - rx * 0.35, cy - ry * 0.45),
+                    tiny_skia::Point::from_xy(cx - rx * 0.2, cy - ry * 0.25),
+                    rx.max(ry) * 1.45,
+                    vec![
+                        tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(255, 255, 255, 0)),
+                        tiny_skia::GradientStop::new(0.55, tiny_skia::Color::from_rgba8(200, 215, 235, 0)),
+                        tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(120, 150, 195, 120)),
+                    ],
+                    tiny_skia::SpreadMode::Pad,
+                    Transform::identity(),
+                );
+                if let Some(shader) = shader {
+                    let paint = Paint { shader, anti_alias: true, ..Default::default() };
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+                continue;
+            }
         };
         if let Some(f) = fill {
             pixmap.fill_path(&path, &paint_of(f), FillRule::Winding, Transform::identity(), None);
@@ -438,50 +470,161 @@ pub fn render_skia(pixmap: &mut tiny_skia::Pixmap, x: f32, y: f32, size: f32, pr
     }
 }
 
-/// The app icon: Nuk on a black rounded square, the same frame Prism uses.
-/// `macos_inset` leaves the transparent margin macOS expects around icons.
+/// Apple's continuous-corner rounded square ("squircle"), as points.
+fn squircle(x: f32, y: f32, size: f32) -> Vec<(f32, f32)> {
+    let n = 4.2f32;
+    let h = size / 2.0;
+    let (cx, cy) = (x + h, y + h);
+    (0..360)
+        .map(|i| {
+            let a = i as f32 / 360.0 * std::f32::consts::TAU;
+            let (sn, cs) = a.sin_cos();
+            let px = cs.abs().powf(2.0 / n) * cs.signum();
+            let py = sn.abs().powf(2.0 / n) * sn.signum();
+            (cx + px * h, cy + py * h)
+        })
+        .collect()
+}
+
+fn path_of(points: &[(f32, f32)]) -> tiny_skia::Path {
+    let mut pb = tiny_skia::PathBuilder::new();
+    for (i, (px, py)) in points.iter().enumerate() {
+        if i == 0 {
+            pb.move_to(*px, *py);
+        } else {
+            pb.line_to(*px, *py);
+        }
+    }
+    pb.close();
+    pb.finish().expect("icon path")
+}
+
+/// The app icon in the macOS style: an arctic-sky squircle with Nuk sitting
+/// on an ice floe. `macos_inset` leaves the transparent margin and drop
+/// shadow macOS expects; without it the art fills the whole square.
 pub fn render_icon(size: u32, scarf: Color32, macos_inset: bool) -> tiny_skia::Pixmap {
-    use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+    use tiny_skia::{
+        Color, FillRule, GradientStop, LinearGradient, Mask, Paint, PathBuilder, Pixmap, Point,
+        RadialGradient, SpreadMode, Transform,
+    };
     let mut pixmap = Pixmap::new(size, size).expect("icon size");
     let s = size as f32;
-    let (inset, radius) = if macos_inset { (s * 0.098, s * 0.185) } else { (0.0, 0.0) };
+    let inset = if macos_inset { s * 100.0 / 1024.0 } else { 0.0 };
     let tile = s - inset * 2.0;
-
-    let mut bg = Paint::default();
-    bg.set_color_rgba8(0, 0, 0, 255);
-    bg.anti_alias = true;
-    let rect = if radius > 0.0 {
-        let pts = rounded_rect([inset / s, inset / s], [(s - inset) / s, (s - inset) / s], radius / s);
-        let mut pb = PathBuilder::new();
-        for (i, p) in pts.iter().enumerate() {
-            if i == 0 {
-                pb.move_to(p[0] * s, p[1] * s);
-            } else {
-                pb.line_to(p[0] * s, p[1] * s);
-            }
-        }
-        pb.close();
-        pb.finish().unwrap()
+    let (x0, y0) = (inset, inset);
+    let at = |fx: f32, fy: f32| Point::from_xy(x0 + fx * tile, y0 + fy * tile);
+    let shape = if macos_inset {
+        path_of(&squircle(x0, y0, tile))
     } else {
         PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, s, s).unwrap())
     };
-    if macos_inset {
-        // Soft drop shadow under the tile like the system icons.
-        let mut shadow = Paint::default();
-        shadow.set_color_rgba8(0, 0, 0, 40);
-        shadow.anti_alias = true;
-        pixmap.fill_path(&rect, &shadow, FillRule::Winding, Transform::from_translate(0.0, s * 0.01), None);
-    }
-    pixmap.fill_path(&rect, &bg, FillRule::Winding, Transform::identity(), None);
+    let shader_paint = |shader| Paint { shader, anti_alias: true, ..Default::default() };
+    let stops = |v: &[(f32, [u8; 4])]| -> Vec<GradientStop> {
+        v.iter().map(|(p, c)| GradientStop::new(*p, Color::from_rgba8(c[0], c[1], c[2], c[3]))).collect()
+    };
 
+    // Drop shadow: a few soft layers below the tile.
+    if macos_inset {
+        for i in 0..10 {
+            let dy = 0.002 + i as f32 * 0.0025;
+            let alpha = 7u8;
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(10, 30, 70, alpha);
+            paint.anti_alias = true;
+            let grow = 1.0 + dy * 0.6;
+            let t = Transform::from_translate(s / 2.0, s / 2.0 + dy * s)
+                .pre_scale(grow, grow)
+                .pre_translate(-s / 2.0, -s / 2.0);
+            pixmap.fill_path(&shape, &paint, FillRule::Winding, t, None);
+        }
+    }
+
+    let mut mask = Mask::new(size, size).expect("mask");
+    mask.fill_path(&shape, FillRule::Winding, true, Transform::identity());
+
+    // Arctic sky.
+    let sky = LinearGradient::new(
+        at(0.5, 0.0),
+        at(0.5, 1.0),
+        stops(&[(0.0, [124, 205, 255, 255]), (0.55, [52, 140, 240, 255]), (1.0, [22, 84, 200, 255])]),
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap();
+    pixmap.fill_path(&shape, &shader_paint(sky), FillRule::Winding, Transform::identity(), None);
+
+    // Glow behind the bear.
+    let glow = RadialGradient::new(
+        at(0.5, 0.42),
+        at(0.5, 0.42),
+        tile * 0.5,
+        stops(&[(0.0, [255, 255, 255, 90]), (1.0, [255, 255, 255, 0])]),
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap();
+    pixmap.fill_path(&shape, &shader_paint(glow), FillRule::Winding, Transform::identity(), Some(&mask));
+
+    // A few snowflakes.
+    for (fx, fy, r) in [(0.16, 0.2, 0.012), (0.27, 0.11, 0.008), (0.82, 0.17, 0.014), (0.88, 0.33, 0.009), (0.12, 0.42, 0.009), (0.7, 0.08, 0.007)] {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(255, 255, 255, 200);
+        paint.anti_alias = true;
+        let c = at(fx, fy);
+        if let Some(dot) = PathBuilder::from_circle(c.x, c.y, r * tile) {
+            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+        }
+    }
+
+    // Ice floe the bear sits on.
+    let floe_top = 0.76;
+    if let Some(floe) = tiny_skia::Rect::from_xywh(x0 - tile * 0.2, y0 + tile * floe_top, tile * 1.4, tile * 0.6).and_then(PathBuilder::from_oval) {
+        let ice = LinearGradient::new(
+            at(0.5, floe_top),
+            at(0.5, 1.0),
+            stops(&[(0.0, [255, 255, 255, 255]), (0.25, [226, 242, 255, 255]), (1.0, [170, 210, 245, 255])]),
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .unwrap();
+        pixmap.fill_path(&floe, &shader_paint(ice), FillRule::Winding, Transform::identity(), Some(&mask));
+    }
+
+    // Soft contact shadow under the bear.
+    for (w, alpha) in [(0.24, 22u8), (0.2, 30), (0.16, 40)] {
+        let c = at(0.5, floe_top + 0.04);
+        if let Some(oval) = tiny_skia::Rect::from_xywh(c.x - w * tile, c.y - 0.035 * tile, w * 2.0 * tile, 0.07 * tile).and_then(PathBuilder::from_oval) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(30, 70, 130, alpha);
+            paint.anti_alias = true;
+            pixmap.fill_path(&oval, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+        }
+    }
+
+    // Nuk.
     let pose = Pose { mood: Mood::Happy, blink: 0.0, look: [0.0, 0.0], scarf, shadow: false };
-    let bear = tile * 0.74;
-    render_skia(
-        &mut pixmap,
-        inset + (tile - bear) / 2.0,
-        inset + (tile - bear) / 2.0 + tile * 0.01,
-        bear,
-        &shapes(&pose),
-    );
+    let bear = tile * 0.72;
+    render_skia(&mut pixmap, x0 + (tile - bear) / 2.0, y0 + tile * 0.115, bear, &shapes(&pose));
+
+    // Glassy highlight across the top and a fine edge, like system icons.
+    let shine = LinearGradient::new(
+        at(0.5, 0.0),
+        at(0.5, 0.5),
+        stops(&[(0.0, [255, 255, 255, 60]), (1.0, [255, 255, 255, 0])]),
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap();
+    pixmap.fill_path(&shape, &shader_paint(shine), FillRule::Winding, Transform::identity(), None);
+    if macos_inset {
+        let mut edge = Paint::default();
+        edge.set_color_rgba8(255, 255, 255, 70);
+        edge.anti_alias = true;
+        let stroke = tiny_skia::Stroke { width: s * 0.004, ..Default::default() };
+        pixmap.stroke_path(&shape, &edge, &stroke, Transform::identity(), Some(&mask));
+    }
     pixmap
 }
+
+/// The scarf colour used in the app icon.
+pub const ICON_SCARF: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x30);
