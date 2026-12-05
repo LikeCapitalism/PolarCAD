@@ -1,0 +1,16 @@
+# AI tooling
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+Agent.md
+agent.md
+.cursor/
+.cursorrules
+.aider*
+.copilot/
+.codex/
+.gemini/
+
+# OS
+.DS_Store
