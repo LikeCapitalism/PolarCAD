@@ -48,9 +48,11 @@ impl TextFont {
     }
 }
 
+type FontCache = Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>;
+
 /// Font files stay in memory once read, since text is re-meshed often.
 fn font_file(path: &str) -> Option<Arc<Vec<u8>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>> = OnceLock::new();
+    static CACHE: OnceLock<FontCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(hit) = cache.lock().unwrap().get(path) {
         return hit.clone();
