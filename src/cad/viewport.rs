@@ -58,6 +58,8 @@ pub enum ViewPreset {
 
 struct RenderMesh {
     source: Object,
+    /// The holes this mesh was cut with, to know when to cut again.
+    holes: Vec<Object>,
     mesh: Mesh,
     /// Per-corner normals, smoothed across soft edges only.
     normals: Vec<[Vec3; 3]>,
@@ -66,10 +68,10 @@ struct RenderMesh {
     local_bounds: (Vec3, Vec3),
 }
 
-fn build_render_mesh(obj: &Object) -> RenderMesh {
+fn build_render_mesh(obj: &Object, doc: &Document, holes: Vec<Object>) -> RenderMesh {
     let local = obj.shape.mesh();
     let local_bounds = local.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
-    let mesh = local.transformed(&obj.transform.matrix());
+    let mesh = if obj.hole { local.transformed(&obj.transform.matrix()) } else { doc.solid_mesh(obj) };
     let face: Vec<Vec3> = mesh
         .triangles
         .iter()
@@ -105,7 +107,7 @@ fn build_render_mesh(obj: &Object) -> RenderMesh {
         })
         .collect();
     let bounds = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
-    RenderMesh { source: obj.clone(), mesh, normals, bounds, local_bounds }
+    RenderMesh { source: obj.clone(), holes, mesh, normals, bounds, local_bounds }
 }
 
 /// A resize handle on one side of the object being resized.
@@ -143,6 +145,7 @@ struct MoveDrag {
     id: u64,
     start_hit: Vec3,
     start_pos: Vec3,
+    start_bounds: (Vec3, Vec3),
 }
 
 pub struct Viewport {
@@ -151,6 +154,10 @@ pub struct Viewport {
     moving: Option<MoveDrag>,
     resizing: Option<ResizeDrag>,
     hovered_handle: Option<usize>,
+    /// Grid step for moving objects, in mm. 0 turns the grid off.
+    pub snap_grid: f32,
+    /// Snap lines to draw this frame: (axis, coordinate).
+    guides: Vec<(usize, f32)>,
     hovered: Option<u64>,
     animate_to: Option<Camera>,
 }
@@ -177,6 +184,8 @@ impl Viewport {
             moving: None,
             resizing: None,
             hovered_handle: None,
+            snap_grid: 1.0,
+            guides: Vec::new(),
             hovered: None,
             animate_to: None,
         }
@@ -252,10 +261,16 @@ impl Viewport {
 
     fn sync_cache(&mut self, doc: &Document) {
         self.cache.retain(|id, _| doc.get(*id).is_some());
+        let holes: Vec<Object> = doc.holes().into_iter().cloned().collect();
         for obj in &doc.objects {
-            let stale = self.cache.get(&obj.id).map(|r| r.source != *obj).unwrap_or(true);
+            let stale = self
+                .cache
+                .get(&obj.id)
+                .map(|r| r.source != *obj || (!obj.hole && r.holes != holes))
+                .unwrap_or(true);
             if stale {
-                self.cache.insert(obj.id, build_render_mesh(obj));
+                let h = if obj.hole { Vec::new() } else { holes.clone() };
+                self.cache.insert(obj.id, build_render_mesh(obj, doc, h));
             }
         }
     }
@@ -349,10 +364,12 @@ impl Viewport {
                     if let Some(obj) = doc.get(id) {
                         let plane_z = hit.z;
                         if let Some(start_hit) = ray_plane(o, d, plane_z) {
+                            let start_bounds = self.cache.get(&id).map(|r| r.bounds).unwrap_or_default();
                             self.moving = Some(MoveDrag {
                                 id,
                                 start_hit,
                                 start_pos: obj.transform.position,
+                                start_bounds,
                             });
                             events.select = Some(Some(id));
                             events.move_started = true;
@@ -370,10 +387,43 @@ impl Viewport {
                     let (o, d) = ray_at(pos);
                     if let Some(hit) = ray_plane(o, d, drag.start_hit.z) {
                         let delta = hit - drag.start_hit;
-                        let snap = |v: f32| v.round();
+                        let free = ui.input(|i| i.modifiers.alt);
+                        let grid = if free { 0.0 } else { self.snap_grid };
+                        let snap = |v: f32| if grid > 0.0 { (v / grid).round() * grid } else { v };
                         let mut np = drag.start_pos + Vec3::new(delta.x, delta.y, 0.0);
                         np.x = snap(np.x);
                         np.y = snap(np.y);
+                        self.guides.clear();
+                        if !free {
+                            // Snap edges and centres to other objects and the plate.
+                            let mm_per_px = self.camera.distance * (self.camera.fov / 2.0).tan() * 2.0 / rect.height();
+                            let tol = (8.0 * mm_per_px).clamp(0.5, 6.0);
+                            let shift = np - drag.start_pos;
+                            let (lo, hi) = (drag.start_bounds.0 + shift, drag.start_bounds.1 + shift);
+                            let others: Vec<(Vec3, Vec3)> = doc
+                                .objects
+                                .iter()
+                                .filter(|o| o.visible && o.id != drag.id)
+                                .filter_map(|o| self.cache.get(&o.id).map(|r| r.bounds))
+                                .collect();
+                            for axis in 0..2 {
+                                let mine = [lo[axis], hi[axis], (lo[axis] + hi[axis]) / 2.0];
+                                let half = if axis == 0 { plate.0 } else { plate.1 } / 2.0;
+                                let mut targets = vec![-half, half, 0.0];
+                                for (ol, oh) in &others {
+                                    targets.extend([ol[axis], oh[axis], (ol[axis] + oh[axis]) / 2.0]);
+                                }
+                                let best = mine
+                                    .iter()
+                                    .flat_map(|m| targets.iter().map(move |t| (t - m, *t)))
+                                    .filter(|(off, _)| off.abs() <= tol)
+                                    .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
+                                if let Some((off, at)) = best {
+                                    np[axis] += off;
+                                    self.guides.push((axis, at));
+                                }
+                            }
+                        }
                         events.moved = Some((drag.id, np));
                     }
                 }
@@ -470,7 +520,12 @@ impl Viewport {
         for obj in doc.objects.iter().filter(|o| o.visible) {
             let Some(rm) = self.cache.get(&obj.id) else { continue };
             let mut base = Color32::from_rgb(obj.color[0], obj.color[1], obj.color[2]);
-            if Some(obj.id) == selected {
+            // Holes are see-through ghosts so the cut stays visible.
+            let ghost = obj.hole.then(|| if Some(obj.id) == selected { 0.45 } else { 0.28 });
+            if obj.hole {
+                base = if Some(obj.id) == selected { p.accent } else { theme::hex(0x9AA3AF) };
+            }
+            if Some(obj.id) == selected && !obj.hole {
                 base = theme::mix(base, p.accent, 0.18);
             } else if Some(obj.id) == self.hovered {
                 base = theme::lighten(base, 0.06);
@@ -485,7 +540,10 @@ impl Viewport {
                 let (Some(a), Some(b), Some(c)) = (project(w[0]), project(w[1]), project(w[2])) else {
                     continue;
                 };
-                let colors = rm.normals[ti].map(|n| shade(base, n, key, fill, to_eye));
+                let mut colors = rm.normals[ti].map(|n| shade(base, n, key, fill, to_eye));
+                if let Some(a) = ghost {
+                    colors = colors.map(|c| theme::with_alpha(c, a));
+                }
                 tris.push(Tri { pts: [a.0, b.0, c.0], colors, depth: a.1 + b.1 + c.1 });
             }
         }
@@ -507,6 +565,21 @@ impl Viewport {
                 mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
             }
             painter.add(Shape::mesh(mesh));
+        }
+
+        if self.moving.is_none() {
+            self.guides.clear();
+        }
+        for &(axis, at) in &self.guides {
+            let (hx, hy) = (plate.0 / 2.0 + 10.0, plate.1 / 2.0 + 10.0);
+            let (a, b) = if axis == 0 {
+                (Vec3::new(at, -hy, 0.05), Vec3::new(at, hy, 0.05))
+            } else {
+                (Vec3::new(-hx, at, 0.05), Vec3::new(hx, at, 0.05))
+            };
+            if let (Some((a, _)), Some((b, _))) = (project(a), project(b)) {
+                painter.line_segment([a, b], Stroke::new(1.5_f32, theme::with_alpha(p.accent, 0.8)));
+            }
         }
 
         if let Some(rm) = selected.and_then(|id| self.cache.get(&id)) {

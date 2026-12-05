@@ -2,7 +2,9 @@
 //! the inspector and the printer on the right.
 
 use crate::bambu::client::{PrintOptions, UploadState};
+use crate::bambu::slicer::{self, Material, Plate as SlicePlate, SliceOptions, Sliced};
 use crate::bambu::{studio, ConnState, Printer, PrinterConfig, PrinterModel};
+use std::sync::{Arc, Mutex};
 use crate::cad::document::{Document, History, ProjectFile, COLORS};
 use crate::cad::export;
 use crate::cad::mesh::{self, ImportedMesh, Shape, ShapeKind};
@@ -36,6 +38,13 @@ struct Toast {
     at: f64,
 }
 
+#[derive(Clone)]
+enum JobState {
+    Slicing,
+    Done(Sliced),
+    Failed(String),
+}
+
 pub enum Request {
     RerunOnboarding,
     Connect(PrinterConfig),
@@ -58,6 +67,12 @@ pub struct Workspace {
     print_open: bool,
     print_file: Option<(String, Vec<u8>)>,
     print_opts: PrintOptions,
+    slice_opts: SliceOptions,
+    job: Option<Arc<Mutex<JobState>>>,
+    job_send: bool,
+    job_error: Option<String>,
+    last_slice: Option<(Option<u32>, Option<f32>)>,
+    print_more: bool,
     last_export: Option<PathBuf>,
     settings_open: bool,
     printer_form: PrinterConfig,
@@ -83,6 +98,12 @@ impl Workspace {
             print_open: false,
             print_file: None,
             print_opts: PrintOptions::default(),
+            slice_opts: SliceOptions::default(),
+            job: None,
+            job_send: false,
+            job_error: None,
+            last_slice: None,
+            print_more: false,
             last_export: None,
             settings_open: false,
             printer_form: settings.printer.clone(),
@@ -101,6 +122,14 @@ impl Workspace {
         self.add_shape(ShapeKind::Sphere, plate);
         self.add_shape(ShapeKind::Torus, plate);
         self.add_shape(ShapeKind::Cone, plate);
+        // A hole through the box shows off cutting.
+        self.add_shape(ShapeKind::Cylinder, plate);
+        if let Some(o) = self.selected.and_then(|id| self.doc.get_mut(id)) {
+            o.shape = Shape::Cylinder { radius: 7.0, height: 30.0, segments: 48 };
+            o.transform.position = Vec3::new(8.0, 0.0, -5.0);
+            o.hole = true;
+            o.name = "Hole".into();
+        }
         self.add_shape(ShapeKind::Text, plate);
         if let Some(o) = self.selected.and_then(|id| self.doc.get_mut(id)) {
             o.shape = Shape::Text { text: "PolarCAD".into(), height: 12.0, depth: 4.0, spacing: 0.5, font: TextFont::Rounded };
@@ -117,6 +146,12 @@ impl Workspace {
             "settings" => self.settings_open = true,
             "printer" => self.tab = Tab::Printer,
             "resize" => self.resizing = self.selected,
+            "hole" => {
+                self.selected = self.doc.objects.first().map(|o| o.id);
+                self.viewport.camera.target = Vec3::new(0.0, 0.0, 10.0);
+                self.viewport.camera.distance = 130.0;
+                self.viewport.camera.pitch = 0.75;
+            }
             "text" => {
                 self.selected = self.doc.objects.last().map(|o| o.id);
                 self.resizing = self.selected;
@@ -378,6 +413,7 @@ impl Workspace {
             .frame(egui::Frame::new().fill(p.viewport))
             .show(ctx, |ui| self.center(ui, settings, p, nuk, plate));
 
+        self.poll_job(ctx, printer);
         if self.print_open {
             self.print_window(ctx, settings, printer, p, plate);
         }
@@ -580,8 +616,19 @@ impl Workspace {
                 }
                 let c = Color32::from_rgb(obj.color[0], obj.color[1], obj.color[2]);
                 let sw = Rect::from_center_size(pos2(rect.min.x + 18.0, rect.center().y), vec2(16.0, 16.0));
-                painter.rect_filled(sw, 5.0, c);
-                painter.rect_stroke(sw, 5.0, Stroke::new(1.0_f32, p.card_border), StrokeKind::Inside);
+                if obj.hole {
+                    // Holes get a hollow, striped swatch.
+                    painter.rect_stroke(sw, 5.0, Stroke::new(1.5_f32, p.grey), StrokeKind::Inside);
+                    for k in [-4.0f32, 0.0, 4.0] {
+                        painter.line_segment(
+                            [pos2(sw.min.x + 4.0 + k, sw.max.y - 3.0), pos2(sw.min.x + 12.0 + k, sw.min.y + 3.0)].map(|q| pos2(q.x.clamp(sw.min.x + 2.0, sw.max.x - 2.0), q.y)),
+                            Stroke::new(1.5_f32, p.grey),
+                        );
+                    }
+                } else {
+                    painter.rect_filled(sw, 5.0, c);
+                    painter.rect_stroke(sw, 5.0, Stroke::new(1.0_f32, p.card_border), StrokeKind::Inside);
+                }
                 let alpha = if obj.visible { 1.0 } else { 0.4 };
                 painter.text(
                     pos2(rect.min.x + 36.0, rect.center().y),
@@ -614,8 +661,9 @@ impl Workspace {
         });
     }
 
-    fn center(&mut self, ui: &mut Ui, settings: &Settings, p: &Palette, nuk: &Animator, plate: (f32, f32, f32)) {
+    fn center(&mut self, ui: &mut Ui, settings: &mut Settings, p: &Palette, nuk: &Animator, plate: (f32, f32, f32)) {
         let rect = ui.max_rect();
+        self.viewport.snap_grid = settings.snap_grid;
         if self.resizing.is_some() && self.resizing != self.selected {
             self.resizing = None;
         }
@@ -682,6 +730,35 @@ impl Workspace {
                 self.viewport.preset(preset, plate.0);
             }
             x -= w + 6.0;
+        }
+
+        // Snap setting, left of the view buttons.
+        {
+            let label = if settings.snap_grid > 0.0 { format!("Snap {} mm", fmt_mm(settings.snap_grid)) } else { "Snap off".to_owned() };
+            let galley = ui.painter().layout_no_wrap(label, theme::heavy(13.0), p.accent);
+            let w = galley.size().x + 22.0;
+            let r = Rect::from_min_size(pos2(x - w - 4.0, rect.min.y + 12.0), vec2(w, 30.0));
+            let resp = ui.interact(r, ui.id().with("snap-chip"), Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(r.translate(vec2(0.0, 2.0)), 10.0, p.card_lip);
+            painter.rect_filled(r, 10.0, if resp.hovered() { p.secondary_background } else { p.card });
+            painter.rect_stroke(r, 10.0, Stroke::new(1.5_f32, p.card_border), StrokeKind::Inside);
+            painter.galley(r.min + vec2(11.0, 15.0 - galley.size().y / 2.0), galley, p.accent);
+            let resp = resp.on_hover_text("Objects snap to this grid and to the edges and centres of other objects. Hold Option to move freely.");
+            let id = ui.make_persistent_id("snap-menu");
+            if resp.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(id));
+            }
+            egui::popup::popup_below_widget(ui, id, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(120.0);
+                for step in [0.0f32, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0] {
+                    let label = if step > 0.0 { format!("{} mm", fmt_mm(step)) } else { "Off".to_owned() };
+                    if ui.selectable_label(settings.snap_grid == step, label).clicked() {
+                        settings.snap_grid = step;
+                        settings.save();
+                    }
+                }
+            });
         }
 
         // Plate name bottom-right.
@@ -751,6 +828,12 @@ impl Workspace {
         ui.add(egui::TextEdit::singleline(&mut obj.name).font(theme::heavy(19.0)).desired_width(f32::INFINITY));
         ui.label(RichText::new(obj.shape.label()).font(theme::regular(13.0)).color(p.secondary_label));
         ui.add_space(8.0);
+        segmented(ui, p, &mut obj.hole, &[(false, "Solid"), (true, "Hole")]);
+        if obj.hole {
+            ui.add_space(2.0);
+            ui.label(RichText::new("Cuts into every solid it touches. Holes are not printed.").font(theme::regular(13.0)).color(p.secondary_label));
+        }
+        ui.add_space(10.0);
 
         // Text gets its own section above the sizes: what it says and the font.
         if let Shape::Text { text, font, .. } = &mut obj.shape {
@@ -865,9 +948,14 @@ impl Workspace {
         });
         ui.add_space(14.0);
 
-        if chunky("Drop to plate").small().outline().show(ui, p).clicked() {
-            action = Some("drop");
-        }
+        ui.columns(2, |c| {
+            if chunky("Drop to plate").small().outline().show(&mut c[0], p).clicked() {
+                action = Some("drop");
+            }
+            if chunky("Center on plate").small().outline().show(&mut c[1], p).clicked() {
+                action = Some("center");
+            }
+        });
         ui.add_space(4.0);
         ui.columns(2, |c| {
             if chunky("Duplicate").small().outline().show(&mut c[0], p).clicked() {
@@ -900,6 +988,16 @@ impl Workspace {
             Some("drop") => {
                 self.change();
                 self.doc.drop_to_plate(id);
+            }
+            Some("center") => {
+                self.change();
+                if let Some(o) = self.doc.get_mut(id) {
+                    if let Some((lo, hi)) = o.world_mesh().bounds() {
+                        let mid = (lo + hi) / 2.0;
+                        o.transform.position.x -= mid.x;
+                        o.transform.position.y -= mid.y;
+                    }
+                }
             }
             Some("dup") => self.duplicate_selected(),
             Some("del") => self.delete_selected(),
@@ -1027,111 +1125,307 @@ impl Workspace {
             .frame(egui::Frame::window(&ctx.style()).inner_margin(20.0))
             .show(ctx, |ui| {
                 ui.set_width(460.0);
+                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 160.0).show(ui, |ui| {
                 let target = settings.printer.model.map(|m| format!("Bambu Lab {}", m.name())).unwrap_or("your printer".into());
-                ui.label(RichText::new(format!("Two steps from your plate to {target}.")).font(theme::regular(15.0)).color(p.secondary_label));
-                ui.add_space(10.0);
+                let connected = printer.map(|pr| pr.state() == ConnState::Connected).unwrap_or(false);
 
-                // Step 1: slice.
                 widgets::card(ui, p, |ui| {
-                    step_header(ui, p, 1, "Slice it in Bambu Studio");
-                    ui.label(RichText::new("PolarCAD sends your plate to Bambu Studio as a 3MF. Choose filament there, press Slice, then Print. Or export the sliced file and send it with step 2.").font(theme::regular(14.0)).color(p.secondary_label));
-                    ui.add_space(8.0);
-                    match &studio_path {
-                        Some(path) => {
-                            if chunky("Open in Bambu Studio").small().show(ui, p).clicked() {
-                                match self.export_for_studio(plate).and_then(|f| studio::open(path, &f)) {
-                                    Ok(()) => self.toast(ctx, "Opening in Bambu Studio…", ToastKind::Info),
-                                    Err(e) => self.toast(ctx, e, ToastKind::Error),
-                                }
-                            }
+                    ui.label(RichText::new(format!("Print on the {target}")).font(theme::heavy(18.0)).color(p.label));
+                    ui.add_space(2.0);
+                    let Some(studio) = studio_path.clone() else {
+                        ui.label(RichText::new("PolarCAD slices with Bambu Studio in the background. Install it once and printing becomes one click.").font(theme::regular(14.0)).color(p.secondary_label));
+                        ui.add_space(6.0);
+                        if chunky("Get Bambu Studio").small().show(ui, p).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(studio::DOWNLOAD_URL));
                         }
-                        None => {
-                            ui.label(RichText::new("Bambu Studio is not installed on this computer.").font(theme::bold(14.0)).color(theme::WARNING));
-                            ui.add_space(4.0);
-                            ui.columns(2, |c| {
-                                if chunky("Get Bambu Studio").small().show(&mut c[0], p).clicked() {
-                                    c[0].ctx().open_url(egui::OpenUrl::new_tab(studio::DOWNLOAD_URL));
-                                }
-                                if chunky("Save 3MF").small().outline().show(&mut c[1], p).clicked() {
-                                    match self.export_for_studio(plate) {
-                                        Ok(f) => studio::reveal(&f),
-                                        Err(e) => self.toast(ctx, e, ToastKind::Error),
-                                    }
+                        return;
+                    };
+                    let Some(model) = settings.printer.model else {
+                        ui.label(RichText::new("Choose your printer model in Settings first.").font(theme::regular(14.0)).color(p.secondary_label));
+                        return;
+                    };
+                    ui.label(RichText::new("PolarCAD slices your plate and sends it straight to the printer.").font(theme::regular(14.0)).color(p.secondary_label));
+                    ui.add_space(8.0);
+
+                    row(ui, p, "Material", |ui| {
+                        egui::ComboBox::from_id_salt("material")
+                            .selected_text(self.slice_opts.material.label())
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for m in Material::ALL {
+                                    ui.selectable_value(&mut self.slice_opts.material, m, m.label());
                                 }
                             });
+                    });
+                    row(ui, p, "Build plate", |ui| {
+                        egui::ComboBox::from_id_salt("plate-type")
+                            .selected_text(self.slice_opts.plate.label())
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for pl in SlicePlate::ALL {
+                                    ui.selectable_value(&mut self.slice_opts.plate, pl, pl.label());
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
+                    ui.columns(2, |c| {
+                        c[0].checkbox(&mut self.slice_opts.supports, "Supports");
+                        c[0].checkbox(&mut self.print_opts.use_ams, "Use AMS");
+                        c[1].checkbox(&mut self.print_opts.bed_leveling, "Bed leveling");
+                        c[1].checkbox(&mut self.print_opts.timelapse, "Timelapse");
+                    });
+                    ui.add_space(8.0);
+
+                    // Progress for the slice and the upload.
+                    let slicing = matches!(self.job.as_ref().map(|j| j.lock().unwrap().clone()), Some(JobState::Slicing));
+                    let upload = printer.and_then(|pr| pr.upload_state());
+                    let uploading = matches!(upload, Some(UploadState::Uploading(_)) | Some(UploadState::Starting));
+                    if slicing {
+                        let t = ui.input(|i| i.time) as f32;
+                        widgets::progress_track(ui, p, egui::Id::new("slicing"), 0.15 + 0.7 * (0.5 + 0.5 * (t * 2.2).sin()));
+                        ui.label(RichText::new("Slicing with Bambu Studio…").font(theme::bold(14.0)).color(p.secondary_label));
+                        ui.ctx().request_repaint();
+                    } else if let Some(state) = &upload {
+                        match state {
+                            UploadState::Uploading(f) => {
+                                widgets::progress_track(ui, p, egui::Id::new("upload"), *f);
+                                ui.label(RichText::new(format!("Sending to the printer… {:.0}%", f * 100.0)).font(theme::bold(14.0)).color(p.secondary_label));
+                            }
+                            UploadState::Starting => {
+                                ui.label(RichText::new("Starting the print…").font(theme::bold(14.0)).color(p.secondary_label));
+                            }
+                            UploadState::Done(_) => {
+                                ui.label(RichText::new("Printing! Nuk is watching it on the Printer tab.").font(theme::bold(14.0)).color(theme::SUCCESS));
+                            }
+                            UploadState::Failed(e) => {
+                                ui.label(RichText::new(e).font(theme::bold(14.0)).color(theme::DANGER));
+                            }
                         }
+                    }
+                    if let Some(err) = &self.job_error {
+                        ui.label(RichText::new(err).font(theme::bold(14.0)).color(theme::DANGER));
+                    }
+                    if let Some((secs, grams)) = self.last_slice {
+                        let mut parts = Vec::new();
+                        if let Some(s) = secs {
+                            parts.push(format!("about {}", fmt_minutes(s.div_ceil(60))));
+                        }
+                        if let Some(g) = grams {
+                            parts.push(format!("{g:.1} g of {}", self.slice_opts.material.label()));
+                        }
+                        if !parts.is_empty() {
+                            ui.label(RichText::new(format!("Last slice: {}", parts.join(", "))).font(theme::regular(13.0)).color(p.secondary_label));
+                        }
+                    }
+                    ui.add_space(6.0);
+
+                    let busy = slicing || uploading;
+                    let printer_busy = printer.map(status_busy).unwrap_or(false);
+                    if connected {
+                        if chunky("Slice and print").icon(Icon::Printer).enabled(!busy && !printer_busy).show(ui, p).clicked() {
+                            self.start_slice(ctx, &studio, model, plate, true);
+                        }
+                        if printer_busy {
+                            ui.label(RichText::new("The printer is busy with another job.").font(theme::regular(13.0)).color(p.secondary_label));
+                        }
+                        ui.add_space(4.0);
+                    } else {
+                        ui.label(RichText::new(if printer.is_some() { "The printer is offline. You can still slice and save the file." } else { "No printer connected. You can still slice and save the file." }).font(theme::regular(13.0)).color(p.secondary_label));
+                        ui.add_space(4.0);
+                    }
+                    let save = chunky("Slice and save file").small();
+                    let save = if connected { save.outline() } else { save };
+                    if save.enabled(!busy).show(ui, p).clicked() {
+                        self.start_slice(ctx, &studio, model, plate, false);
                     }
                 });
                 ui.add_space(10.0);
 
-                // Step 2: send a sliced file straight to the printer.
-                widgets::card(ui, p, |ui| {
-                    step_header(ui, p, 2, "Send it to the printer");
-                    let connected = printer.map(|pr| pr.state() == ConnState::Connected).unwrap_or(false);
-                    if !connected {
-                        ui.label(RichText::new(if printer.is_some() { "The printer is offline right now. Check that it is on and in LAN mode." } else { "Connect a printer in Settings first." }).font(theme::regular(14.0)).color(p.secondary_label));
-                        return;
-                    }
-                    let printer = printer.unwrap();
-                    ui.label(RichText::new("Pick a sliced .gcode.3mf. PolarCAD uploads it over your network and starts the print.").font(theme::regular(14.0)).color(p.secondary_label));
-                    ui.add_space(8.0);
-                    let picked = self.print_file.as_ref().map(|(n, d)| format!("{n} · {:.1} MB", d.len() as f32 / 1_048_576.0));
-                    let pick_label = picked.as_deref().unwrap_or("Choose sliced file…");
-                    if chunky(pick_label).small().outline().show(ui, p).clicked() {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("Sliced Bambu file", &["3mf"]).pick_file() {
-                            match std::fs::read(&path) {
-                                Ok(data) => {
-                                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                                    self.print_file = Some((name, data));
-                                    printer.clear_upload();
+                if chunky(if self.print_more { "Fewer options" } else { "More ways to print" }).small().plain().show(ui, p).clicked() {
+                    self.print_more = !self.print_more;
+                }
+                if self.print_more {
+                    ui.add_space(6.0);
+                    // Step 1: slice.
+                    widgets::card(ui, p, |ui| {
+                        step_header(ui, p, 1, "Open in Bambu Studio");
+                        ui.label(RichText::new("Fine-tune everything in Bambu Studio and print from there.").font(theme::regular(14.0)).color(p.secondary_label));
+                        ui.add_space(8.0);
+                        match &studio_path {
+                            Some(path) => {
+                                if chunky("Open in Bambu Studio").small().show(ui, p).clicked() {
+                                    match self.export_for_studio(plate).and_then(|f| studio::open(path, &f)) {
+                                        Ok(()) => self.toast(ctx, "Opening in Bambu Studio…", ToastKind::Info),
+                                        Err(e) => self.toast(ctx, e, ToastKind::Error),
+                                    }
                                 }
-                                Err(e) => self.toast(ctx, format!("Could not read the file: {e}"), ToastKind::Error),
+                            }
+                            None => {
+                                ui.label(RichText::new("Bambu Studio is not installed on this computer.").font(theme::bold(14.0)).color(theme::WARNING));
+                                ui.add_space(4.0);
+                                ui.columns(2, |c| {
+                                    if chunky("Get Bambu Studio").small().show(&mut c[0], p).clicked() {
+                                        c[0].ctx().open_url(egui::OpenUrl::new_tab(studio::DOWNLOAD_URL));
+                                    }
+                                    if chunky("Save 3MF").small().outline().show(&mut c[1], p).clicked() {
+                                        match self.export_for_studio(plate) {
+                                            Ok(f) => studio::reveal(&f),
+                                            Err(e) => self.toast(ctx, e, ToastKind::Error),
+                                        }
+                                    }
+                                });
                             }
                         }
-                    }
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.print_opts.bed_leveling, "Bed leveling");
-                    ui.checkbox(&mut self.print_opts.use_ams, "Use AMS");
-                    ui.checkbox(&mut self.print_opts.timelapse, "Record timelapse");
-                    ui.horizontal(|ui| {
-                        ui.label("Plate");
-                        ui.add(egui::DragValue::new(&mut self.print_opts.plate).range(1..=36));
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
-                    let upload = printer.upload_state();
-                    let busy = matches!(upload, Some(UploadState::Uploading(_)) | Some(UploadState::Starting));
-                    match &upload {
-                        Some(UploadState::Uploading(f)) => {
-                            widgets::progress_track(ui, p, egui::Id::new("upload"), *f);
-                            ui.label(RichText::new(format!("Uploading… {:.0}%", f * 100.0)).font(theme::bold(13.0)).color(p.secondary_label));
+                    // Step 2: send a sliced file straight to the printer.
+                    widgets::card(ui, p, |ui| {
+                        step_header(ui, p, 2, "Send a sliced file");
+                        let connected = printer.map(|pr| pr.state() == ConnState::Connected).unwrap_or(false);
+                        if !connected {
+                            ui.label(RichText::new(if printer.is_some() { "The printer is offline right now. Check that it is on and in LAN mode." } else { "Connect a printer in Settings first." }).font(theme::regular(14.0)).color(p.secondary_label));
+                            return;
                         }
-                        Some(UploadState::Starting) => {
-                            ui.label(RichText::new("Starting the print…").font(theme::bold(14.0)).color(p.secondary_label));
+                        let printer = printer.unwrap();
+                        ui.label(RichText::new("Pick a sliced .gcode.3mf. PolarCAD uploads it over your network and starts the print.").font(theme::regular(14.0)).color(p.secondary_label));
+                        ui.add_space(8.0);
+                        let picked = self.print_file.as_ref().map(|(n, d)| format!("{n} · {:.1} MB", d.len() as f32 / 1_048_576.0));
+                        let pick_label = picked.as_deref().unwrap_or("Choose sliced file…");
+                        if chunky(pick_label).small().outline().show(ui, p).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("Sliced Bambu file", &["3mf"]).pick_file() {
+                                match std::fs::read(&path) {
+                                    Ok(data) => {
+                                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                        self.print_file = Some((name, data));
+                                        printer.clear_upload();
+                                    }
+                                    Err(e) => self.toast(ctx, format!("Could not read the file: {e}"), ToastKind::Error),
+                                }
+                            }
                         }
-                        Some(UploadState::Done(name)) => {
-                            ui.label(RichText::new(format!("Sent {name}. Nuk is watching it on the Printer tab.")).font(theme::bold(14.0)).color(theme::SUCCESS));
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut self.print_opts.bed_leveling, "Bed leveling");
+                        ui.checkbox(&mut self.print_opts.use_ams, "Use AMS");
+                        ui.checkbox(&mut self.print_opts.timelapse, "Record timelapse");
+                        ui.horizontal(|ui| {
+                            ui.label("Plate");
+                            ui.add(egui::DragValue::new(&mut self.print_opts.plate).range(1..=36));
+                        });
+                        ui.add_space(8.0);
+
+                        let upload = printer.upload_state();
+                        let busy = matches!(upload, Some(UploadState::Uploading(_)) | Some(UploadState::Starting));
+                        match &upload {
+                            Some(UploadState::Uploading(f)) => {
+                                widgets::progress_track(ui, p, egui::Id::new("upload"), *f);
+                                ui.label(RichText::new(format!("Uploading… {:.0}%", f * 100.0)).font(theme::bold(13.0)).color(p.secondary_label));
+                            }
+                            Some(UploadState::Starting) => {
+                                ui.label(RichText::new("Starting the print…").font(theme::bold(14.0)).color(p.secondary_label));
+                            }
+                            Some(UploadState::Done(name)) => {
+                                ui.label(RichText::new(format!("Sent {name}. Nuk is watching it on the Printer tab.")).font(theme::bold(14.0)).color(theme::SUCCESS));
+                            }
+                            Some(UploadState::Failed(e)) => {
+                                ui.label(RichText::new(e).font(theme::bold(14.0)).color(theme::DANGER));
+                            }
+                            None => {}
                         }
-                        Some(UploadState::Failed(e)) => {
-                            ui.label(RichText::new(e).font(theme::bold(14.0)).color(theme::DANGER));
+                        ui.add_space(4.0);
+                        let ready = self.print_file.is_some() && !busy && !status_busy(printer);
+                        if chunky("Upload and print").icon(Icon::Printer).enabled(ready).show(ui, p).clicked() {
+                            if let Some((name, data)) = self.print_file.clone() {
+                                printer.upload_and_print(name, data, self.print_opts.clone(), ctx.clone());
+                                self.tab = Tab::Printer;
+                            }
                         }
-                        None => {}
-                    }
-                    ui.add_space(4.0);
-                    let ready = self.print_file.is_some() && !busy && !status_busy(printer);
-                    if chunky("Upload and print").icon(Icon::Printer).enabled(ready).show(ui, p).clicked() {
-                        if let Some((name, data)) = self.print_file.clone() {
-                            printer.upload_and_print(name, data, self.print_opts.clone(), ctx.clone());
-                            self.tab = Tab::Printer;
+                        if status_busy(printer) {
+                            ui.label(RichText::new("The printer is busy with another job.").font(theme::regular(13.0)).color(p.secondary_label));
                         }
-                    }
-                    if status_busy(printer) {
-                        ui.label(RichText::new("The printer is busy with another job.").font(theme::regular(13.0)).color(p.secondary_label));
-                    }
+                    });
+                }
                 });
             });
         if !open {
             self.print_open = false;
+        }
+    }
+
+    /// Export the plate and slice it on a background thread. When it is
+    /// done, `poll_job` either sends it to the printer or asks where to save.
+    fn start_slice(&mut self, ctx: &Context, studio: &std::path::Path, model: PrinterModel, plate: (f32, f32, f32), send: bool) {
+        self.job_error = None;
+        let bytes = match export::write_3mf(&self.doc, Vec3::new(plate.0 / 2.0, plate.1 / 2.0, 0.0)) {
+            Ok(b) => b,
+            Err(e) => {
+                self.job_error = Some(e);
+                return;
+            }
+        };
+        let work = settings::export_dir().join("slice");
+        if let Err(e) = std::fs::create_dir_all(&work) {
+            self.job_error = Some(e.to_string());
+            return;
+        }
+        let name: String = self
+            .title()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let input = work.join("plate.3mf");
+        let output = work.join(format!("{name}.gcode.3mf"));
+        let state = Arc::new(Mutex::new(JobState::Slicing));
+        self.job = Some(state.clone());
+        self.job_send = send;
+        let studio = studio.to_path_buf();
+        let opts = self.slice_opts.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = std::fs::write(&input, bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|_| slicer::slice(&studio, model, &input, &output, &opts));
+            *state.lock().unwrap() = match result {
+                Ok(s) => JobState::Done(s),
+                Err(e) => JobState::Failed(e),
+            };
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_job(&mut self, ctx: &Context, printer: Option<&Printer>) {
+        let Some(job) = &self.job else { return };
+        let state = job.lock().unwrap().clone();
+        match state {
+            JobState::Slicing => {}
+            JobState::Failed(e) => {
+                self.job_error = Some(e);
+                self.job = None;
+            }
+            JobState::Done(sliced) => {
+                self.job = None;
+                self.last_slice = Some((sliced.seconds, sliced.grams));
+                let name = sliced.file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                match printer.filter(|_| self.job_send) {
+                    Some(pr) if pr.state() == ConnState::Connected => {
+                        pr.upload_and_print(name, sliced.data, self.print_opts.clone(), ctx.clone());
+                        self.tab = Tab::Printer;
+                    }
+                    Some(_) => self.job_error = Some("The printer went offline. Try again when it is back.".into()),
+                    None => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Sliced Bambu file", &["3mf"])
+                            .set_file_name(&name)
+                            .save_file()
+                        {
+                            match std::fs::write(&path, &sliced.data) {
+                                Ok(()) => self.toast(ctx, "Saved the sliced file", ToastKind::Info),
+                                Err(e) => self.toast(ctx, format!("Could not save: {e}"), ToastKind::Error),
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1554,4 +1848,8 @@ fn font_picker(ui: &mut Ui, p: &Palette, font: &mut TextFont, search: &mut Strin
             ui.memory_mut(|m| m.close_popup());
         }
     });
+}
+
+fn fmt_mm(v: f32) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }
 }

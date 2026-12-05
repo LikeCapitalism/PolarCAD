@@ -38,6 +38,9 @@ pub struct Object {
     pub color: [u8; 3],
     #[serde(default = "yes")]
     pub visible: bool,
+    /// Holes cut into every solid they overlap instead of printing.
+    #[serde(default)]
+    pub hole: bool,
 }
 
 fn yes() -> bool {
@@ -82,6 +85,7 @@ impl Document {
             transform: Transform { position, ..Default::default() },
             color,
             visible: true,
+            hole: false,
         });
         id
     }
@@ -121,10 +125,38 @@ impl Document {
     /// One mesh with every visible object, for exporting.
     pub fn merged_mesh(&self) -> Mesh {
         let mut out = Mesh::default();
-        for o in self.objects.iter().filter(|o| o.visible) {
-            out.append(&o.world_mesh());
+        for o in self.printable() {
+            out.append(&self.solid_mesh(o));
         }
         out
+    }
+
+    /// Visible objects that end up in the print (everything but holes).
+    pub fn printable(&self) -> impl Iterator<Item = &Object> {
+        self.objects.iter().filter(|o| o.visible && !o.hole)
+    }
+
+    pub fn holes(&self) -> Vec<&Object> {
+        self.objects.iter().filter(|o| o.visible && o.hole).collect()
+    }
+
+    /// The object in world space with every overlapping hole cut out.
+    pub fn solid_mesh(&self, obj: &Object) -> Mesh {
+        let mesh = obj.world_mesh();
+        if obj.hole {
+            return mesh;
+        }
+        let Some((lo, hi)) = mesh.bounds() else { return mesh };
+        let cutters: Vec<Mesh> = self
+            .holes()
+            .into_iter()
+            .map(|h| h.world_mesh())
+            .filter(|h| match h.bounds() {
+                Some((hl, hh)) => hl.cmple(hi).all() && hh.cmpge(lo).all(),
+                None => false,
+            })
+            .collect();
+        super::csg::subtract_all(&mesh, &cutters)
     }
 
     pub fn unique_name(&self, base: &str) -> String {

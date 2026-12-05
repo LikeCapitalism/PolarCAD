@@ -7,6 +7,7 @@
 pub mod client;
 pub mod ftps;
 pub mod models;
+pub mod slicer;
 pub mod mqtt;
 pub mod studio;
 pub mod tls;

@@ -1,3 +1,4 @@
+pub mod csg;
 pub mod document;
 pub mod export;
 pub mod mesh;

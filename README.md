@@ -13,10 +13,11 @@
 | | |
 |---|---|
 | Shapes | Box (with rounded edges), cylinder, sphere, cone, ring, wedge, tube and 3D text, all sized in millimetres |
-| Editing | Drag objects across the plate, double-click a shape to resize it with handles, exact position, rotation and scale, colours, undo and redo |
+| Editing | Drag objects across the plate with snapping to edges, centres and the plate, double-click a shape to resize it with handles, exact position, rotation and scale, colours, undo and redo |
+| Holes | Turn any shape into a hole and it cuts into every solid it touches, in the view and in exported files |
 | Files | Projects save as `.polarcad` files. Import STL, export 3MF or STL |
 | Bambu Lab | Live printer status, pause, resume, stop and chamber light over your local network |
-| Printing | Open the plate in Bambu Studio to slice, or upload a sliced `.gcode.3mf` and start it from PolarCAD |
+| Printing | One click: PolarCAD slices with Bambu Studio in the background, uploads and starts the print. Pick material, build plate, supports and AMS |
 | Appearance | Light, dark or automatic, nine accent colours. Nuk the polar bear wears the one you pick |
 
 ## Bambu Lab printers
@@ -30,7 +31,7 @@ PolarCAD talks to the printer directly on your network. It never goes through th
 
 Status and commands use MQTT on port 8883 and uploads use FTPS on port 990. The access code is stored only in PolarCAD's settings file on your computer.
 
-PolarCAD does not slice. It hands the plate to Bambu Studio, which you can [download from Bambu Lab](https://bambulab.com/en/download/studio).
+Slicing uses Bambu Studio's command-line mode and its built-in printer, process and filament presets, so Bambu Studio needs to be installed. You can [download it from Bambu Lab](https://bambulab.com/en/download/studio). You can also open the plate in Bambu Studio or send a file you sliced yourself.
 
 Supported models: X1 Carbon, X1E, P1S, P1P, P2S, A1, A1 mini, H2D and H2S.
 

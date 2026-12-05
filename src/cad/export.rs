@@ -26,11 +26,14 @@ pub fn write_3mf(doc: &Document, plate_offset: Vec3) -> Result<Vec<u8>, String> 
          <metadata name=\"Application\">PolarCAD</metadata>\n<resources>\n",
     );
     let mut ids = Vec::new();
-    for (i, obj) in doc.objects.iter().filter(|o| o.visible).enumerate() {
-        let id = i + 1;
-        ids.push(id);
+    for obj in doc.printable() {
         // Shared corners keep the mesh closed, which slicers check for.
-        let mesh: Mesh = weld(obj.world_mesh());
+        let mesh: Mesh = weld(doc.solid_mesh(obj));
+        if mesh.triangles.is_empty() {
+            continue; // cut away completely
+        }
+        let id = ids.len() + 1;
+        ids.push(id);
         let _ = writeln!(
             model,
             "<object id=\"{id}\" type=\"model\" name=\"{}\"><mesh><vertices>",

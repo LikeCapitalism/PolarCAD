@@ -24,6 +24,8 @@ pub struct Settings {
     pub has_bambu: Option<bool>,
     pub printer: PrinterConfig,
     pub last_project: Option<PathBuf>,
+    /// Grid step for moving objects, in mm. 0 turns the grid off.
+    pub snap_grid: f32,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             has_bambu: None,
             printer: PrinterConfig::default(),
             last_project: None,
+            snap_grid: 1.0,
         }
     }
 }
