@@ -62,10 +62,14 @@ struct RenderMesh {
     /// Per-corner normals, smoothed across soft edges only.
     normals: Vec<[Vec3; 3]>,
     bounds: (Vec3, Vec3),
+    /// Bounds before the object's transform, for the resize handles.
+    local_bounds: (Vec3, Vec3),
 }
 
 fn build_render_mesh(obj: &Object) -> RenderMesh {
-    let mesh = obj.world_mesh();
+    let local = obj.shape.mesh();
+    let local_bounds = local.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    let mesh = local.transformed(&obj.transform.matrix());
     let face: Vec<Vec3> = mesh
         .triangles
         .iter()
@@ -101,7 +105,38 @@ fn build_render_mesh(obj: &Object) -> RenderMesh {
         })
         .collect();
     let bounds = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
-    RenderMesh { source: obj.clone(), mesh, normals, bounds }
+    RenderMesh { source: obj.clone(), mesh, normals, bounds, local_bounds }
+}
+
+/// A resize handle on one side of the object being resized.
+#[derive(Clone, Copy)]
+struct Handle {
+    axis: usize,
+    world: Vec3,
+    /// Unit direction the handle moves in, in world space.
+    dir: Vec3,
+    /// World millimetres per local unit along that direction.
+    scale: f32,
+    /// Size of the shape along this axis, in local units.
+    extent: f32,
+}
+
+struct ResizeDrag {
+    id: u64,
+    handle: Handle,
+    start_t: f32,
+}
+
+/// One frame of a handle drag. `world_delta` is how far the handle moved
+/// in millimetres, snapped to 0.5 mm.
+#[derive(Clone, Copy, Debug)]
+pub struct Resize {
+    pub id: u64,
+    pub axis: usize,
+    pub world_delta: f32,
+    pub dir: Vec3,
+    pub scale: f32,
+    pub extent: f32,
 }
 
 struct MoveDrag {
@@ -114,6 +149,8 @@ pub struct Viewport {
     pub camera: Camera,
     cache: HashMap<u64, RenderMesh>,
     moving: Option<MoveDrag>,
+    resizing: Option<ResizeDrag>,
+    hovered_handle: Option<usize>,
     hovered: Option<u64>,
     animate_to: Option<Camera>,
 }
@@ -125,6 +162,11 @@ pub struct ViewEvents {
     pub move_started: bool,
     pub moved: Option<(u64, Vec3)>,
     pub move_finished: bool,
+    /// The user double-clicked a shape (or empty space, with None).
+    pub edit: Option<Option<u64>>,
+    pub resize_started: bool,
+    pub resize: Option<Resize>,
+    pub resize_finished: bool,
 }
 
 impl Viewport {
@@ -133,6 +175,8 @@ impl Viewport {
             camera: Camera::home(plate),
             cache: HashMap::new(),
             moving: None,
+            resizing: None,
+            hovered_handle: None,
             hovered: None,
             animate_to: None,
         }
@@ -216,12 +260,14 @@ impl Viewport {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         doc: &Document,
         selected: Option<u64>,
+        resize_target: Option<u64>,
         plate: (f32, f32, f32),
         p: &Palette,
     ) -> ViewEvents {
@@ -246,14 +292,57 @@ impl Viewport {
 
         // ---- input
         let pointer = response.hover_pos();
+        let handles = resize_target.map(|id| self.handles(doc, id)).unwrap_or_default();
+        let handle_at = |pos: Pos2| -> Option<usize> {
+            handles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| project_point(&view_proj, rect, h.world).map(|(sp, _)| (i, sp.distance(pos))))
+                .filter(|(_, d)| *d < 14.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
+        self.hovered_handle = if self.resizing.is_some() { self.hovered_handle } else { pointer.and_then(handle_at) };
         self.hovered = None;
-        if let (Some(pos), None) = (pointer, &self.moving) {
+        if let (Some(pos), None, None) = (pointer, &self.moving, self.hovered_handle) {
             let (o, d) = ray_at(pos);
             self.hovered = self.pick(doc, o, d).map(|(id, _)| id);
         }
 
         let shift = ui.input(|i| i.modifiers.shift);
-        if response.drag_started_by(egui::PointerButton::Primary) && !shift {
+        // Handles win over the shape underneath them.
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let (Some(pos), Some(id)) = (response.interact_pointer_pos(), resize_target) {
+                if let Some(i) = handle_at(pos) {
+                    let h = handles[i];
+                    let (o, d) = ray_at(pos);
+                    self.resizing = Some(ResizeDrag { id, handle: h, start_t: closest_on_axis(h.world, h.dir, o, d) });
+                    self.hovered_handle = Some(i);
+                    events.resize_started = true;
+                }
+            }
+        }
+        if let Some(drag) = &self.resizing {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let (o, d) = ray_at(pos);
+                    let t = closest_on_axis(drag.handle.world, drag.handle.dir, o, d);
+                    let h = drag.handle;
+                    events.resize = Some(Resize {
+                        id: drag.id,
+                        axis: h.axis,
+                        world_delta: ((t - drag.start_t) * 2.0).round() / 2.0,
+                        dir: h.dir,
+                        scale: h.scale,
+                        extent: h.extent,
+                    });
+                }
+            }
+            if response.drag_stopped() {
+                self.resizing = None;
+                events.resize_finished = true;
+            }
+        } else if response.drag_started_by(egui::PointerButton::Primary) && !shift {
             if let Some(pos) = response.interact_pointer_pos() {
                 let (o, d) = ray_at(pos);
                 if let Some((id, hit)) = self.pick(doc, o, d) {
@@ -273,7 +362,9 @@ impl Viewport {
             }
         }
 
-        if let Some(drag) = &self.moving {
+        if self.resizing.is_some() || events.resize_finished {
+            // Resizing owns the drag.
+        } else if let Some(drag) = &self.moving {
             if response.dragged_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let (o, d) = ray_at(pos);
@@ -321,7 +412,13 @@ impl Viewport {
             }
         }
 
-        if response.clicked() {
+        if response.double_clicked() {
+            let picked = pointer.and_then(|pos| {
+                let (o, d) = ray_at(pos);
+                self.pick(doc, o, d).map(|(id, _)| id)
+            });
+            events.edit = Some(picked);
+        } else if response.clicked() && self.hovered_handle.is_none() {
             let picked = pointer.and_then(|pos| {
                 let (o, d) = ray_at(pos);
                 self.pick(doc, o, d).map(|(id, _)| id)
@@ -329,7 +426,9 @@ impl Viewport {
             events.select = Some(picked);
         }
 
-        if self.hovered.is_some() && self.moving.is_none() {
+        if self.hovered_handle.is_some() || self.resizing.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if self.hovered.is_some() && self.moving.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         if self.moving.is_some() {
@@ -414,8 +513,49 @@ impl Viewport {
             self.draw_selection(&painter, &project, rm.bounds, p);
         }
 
+        for (i, h) in handles.iter().enumerate() {
+            let Some((at, _)) = project_point(&view_proj, rect, h.world) else { continue };
+            let active = self.hovered_handle == Some(i);
+            // A short guide line shows which way the handle moves.
+            if let (Some((a, _)), Some((b, _))) = (
+                project_point(&view_proj, rect, h.world - h.dir * 6.0),
+                project_point(&view_proj, rect, h.world + h.dir * 6.0),
+            ) {
+                painter.line_segment([a, b], Stroke::new(2.0_f32, theme::with_alpha(p.accent, 0.6)));
+            }
+            let r = if active { 9.0 } else { 7.0 };
+            painter.circle_filled(at + egui::vec2(0.0, 2.0), r, p.accent_lip);
+            painter.circle_filled(at, r, p.accent);
+            painter.circle_stroke(at, r, Stroke::new(2.0_f32, Color32::WHITE));
+        }
+
         self.draw_axes(&painter, rect, p);
         events
+    }
+
+    fn handles(&self, doc: &Document, id: u64) -> Vec<Handle> {
+        let (Some(obj), Some(rm)) = (doc.get(id), self.cache.get(&id)) else { return Vec::new() };
+        let m = obj.transform.matrix();
+        let (lo, hi) = rm.local_bounds;
+        let c = (lo + hi) / 2.0;
+        let spots = [
+            (0, Vec3::new(hi.x, c.y, c.z), Vec3::X),
+            (1, Vec3::new(c.x, hi.y, c.z), Vec3::Y),
+            (2, Vec3::new(c.x, c.y, hi.z), Vec3::Z),
+        ];
+        spots
+            .into_iter()
+            .map(|(axis, local, dir)| {
+                let world_dir = m.transform_vector3(dir);
+                Handle {
+                    axis,
+                    world: m.transform_point3(local),
+                    dir: world_dir.normalize_or_zero(),
+                    scale: world_dir.length().max(1e-4),
+                    extent: (hi - lo)[axis],
+                }
+            })
+            .collect()
     }
 
     fn pick(&self, doc: &Document, origin: Vec3, dir: Vec3) -> Option<(u64, Vec3)> {
@@ -518,7 +658,7 @@ impl Viewport {
         if let Some((pos, _)) = project(top) {
             let text = format!("{:.1} × {:.1} × {:.1} mm", size.x, size.y, size.z);
             let galley = painter.layout_no_wrap(text, theme::heavy(12.0), p.on_accent);
-            let r = Rect::from_center_size(pos - egui::vec2(0.0, 22.0), galley.size() + egui::vec2(16.0, 8.0));
+            let r = Rect::from_center_size(pos - egui::vec2(0.0, 34.0), galley.size() + egui::vec2(16.0, 8.0));
             painter.rect_filled(r, 255.0, p.accent);
             painter.galley(r.min + egui::vec2(8.0, 4.0), galley, p.on_accent);
         }
@@ -596,4 +736,27 @@ fn ray_triangle(o: Vec3, d: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
     }
     let t = e2.dot(q) * inv;
     (t > 1e-4).then_some(t)
+}
+
+fn project_point(view_proj: &Mat4, rect: Rect, v: Vec3) -> Option<(Pos2, f32)> {
+    let c = *view_proj * v.extend(1.0);
+    if c.w <= 1.0 {
+        return None;
+    }
+    let n = c.truncate() / c.w;
+    Some((
+        pos2(rect.center().x + n.x * rect.width() / 2.0, rect.center().y - n.y * rect.height() / 2.0),
+        c.w,
+    ))
+}
+
+/// Position along the line `origin + t * dir` closest to the mouse ray.
+fn closest_on_axis(origin: Vec3, dir: Vec3, ray_o: Vec3, ray_d: Vec3) -> f32 {
+    let w = origin - ray_o;
+    let b = dir.dot(ray_d);
+    let denom = 1.0 - b * b;
+    if denom.abs() < 1e-6 {
+        return 0.0;
+    }
+    (b * ray_d.dot(w) - dir.dot(w)) / denom
 }

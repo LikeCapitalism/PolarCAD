@@ -12,8 +12,8 @@
 
 | | |
 |---|---|
-| Shapes | Box (with rounded edges), cylinder, sphere, cone, ring, wedge and tube, all sized in millimetres |
-| Editing | Drag objects across the plate, exact position, rotation and scale, colours, undo and redo |
+| Shapes | Box (with rounded edges), cylinder, sphere, cone, ring, wedge, tube and 3D text, all sized in millimetres |
+| Editing | Drag objects across the plate, double-click a shape to resize it with handles, exact position, rotation and scale, colours, undo and redo |
 | Files | Projects save as `.polarcad` files. Import STL, export 3MF or STL |
 | Bambu Lab | Live printer status, pause, resume, stop and chamber light over your local network |
 | Printing | Open the plate in Bambu Studio to slice, or upload a sliced `.gcode.3mf` and start it from PolarCAD |

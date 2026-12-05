@@ -1,6 +1,7 @@
 //! Triangle meshes and the primitive shapes PolarCAD can build.
 //! Units are millimetres, Z points up, and every primitive sits on Z = 0.
 
+use super::text::TextFont;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -68,6 +69,7 @@ pub enum Shape {
     Torus { major: f32, minor: f32, segments: u32 },
     Wedge { size: Vec3 },
     Tube { outer: f32, inner: f32, height: f32, segments: u32 },
+    Text { text: String, height: f32, depth: f32, spacing: f32, font: TextFont },
     Imported { mesh: ImportedMesh },
 }
 
@@ -87,10 +89,11 @@ pub enum ShapeKind {
     Torus,
     Wedge,
     Tube,
+    Text,
 }
 
 impl ShapeKind {
-    pub const ALL: [ShapeKind; 7] = [
+    pub const ALL: [ShapeKind; 8] = [
         ShapeKind::Box,
         ShapeKind::Cylinder,
         ShapeKind::Sphere,
@@ -98,6 +101,7 @@ impl ShapeKind {
         ShapeKind::Torus,
         ShapeKind::Wedge,
         ShapeKind::Tube,
+        ShapeKind::Text,
     ];
 
     pub fn label(self) -> &'static str {
@@ -109,6 +113,7 @@ impl ShapeKind {
             ShapeKind::Torus => "Ring",
             ShapeKind::Wedge => "Wedge",
             ShapeKind::Tube => "Tube",
+            ShapeKind::Text => "Text",
         }
     }
 
@@ -121,6 +126,13 @@ impl ShapeKind {
             ShapeKind::Torus => Shape::Torus { major: 12.0, minor: 4.0, segments: 64 },
             ShapeKind::Wedge => Shape::Wedge { size: Vec3::new(20.0, 20.0, 20.0) },
             ShapeKind::Tube => Shape::Tube { outer: 10.0, inner: 7.0, height: 20.0, segments: 64 },
+            ShapeKind::Text => Shape::Text {
+                text: "Hello".into(),
+                height: 10.0,
+                depth: 3.0,
+                spacing: 0.5,
+                font: TextFont::Rounded,
+            },
         }
     }
 }
@@ -135,6 +147,7 @@ impl Shape {
             Shape::Torus { .. } => "Ring",
             Shape::Wedge { .. } => "Wedge",
             Shape::Tube { .. } => "Tube",
+            Shape::Text { .. } => "Text",
             Shape::Imported { .. } => "Imported mesh",
         }
     }
@@ -154,6 +167,7 @@ impl Shape {
             Shape::Torus { major, minor, segments } => torus(*major, *minor, *segments),
             Shape::Wedge { size } => wedge(*size),
             Shape::Tube { outer, inner, height, segments } => tube(*outer, *inner, *height, *segments),
+            Shape::Text { text, height, depth, spacing, font } => super::text::mesh(text, *height, *depth, *spacing, *font),
             Shape::Imported { mesh } => Mesh {
                 positions: mesh.positions.iter().map(|p| Vec3::from_array(*p)).collect(),
                 triangles: mesh.triangles.clone(),

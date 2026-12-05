@@ -6,6 +6,8 @@ use crate::bambu::{studio, ConnState, Printer, PrinterConfig, PrinterModel};
 use crate::cad::document::{Document, History, ProjectFile, COLORS};
 use crate::cad::export;
 use crate::cad::mesh::{self, ImportedMesh, Shape, ShapeKind};
+use crate::cad::text::TextFont;
+use crate::cad::viewport::Resize;
 use crate::cad::viewport::{ViewPreset, Viewport};
 use crate::settings::{self, Settings, ThemeMode};
 use crate::ui::icons::{self, Icon};
@@ -44,6 +46,9 @@ pub struct Workspace {
     doc: Document,
     history: History,
     selected: Option<u64>,
+    /// The object being resized with handles (double-click to start).
+    resizing: Option<u64>,
+    resize_origin: Option<crate::cad::document::Object>,
     viewport: Viewport,
     path: Option<PathBuf>,
     saved: Document,
@@ -72,6 +77,8 @@ impl Workspace {
             tab: Tab::Object,
             toast: None,
             edit_session: false,
+            resizing: None,
+            resize_origin: None,
             print_open: false,
             print_file: None,
             print_opts: PrintOptions::default(),
@@ -92,6 +99,11 @@ impl Workspace {
         self.add_shape(ShapeKind::Sphere, plate);
         self.add_shape(ShapeKind::Torus, plate);
         self.add_shape(ShapeKind::Cone, plate);
+        self.add_shape(ShapeKind::Text, plate);
+        if let Some(o) = self.selected.and_then(|id| self.doc.get_mut(id)) {
+            o.shape = Shape::Text { text: "PolarCAD".into(), height: 12.0, depth: 4.0, spacing: 0.5, font: TextFont::Rounded };
+            o.transform.position = Vec3::new(0.0, -50.0, 0.0);
+        }
         self.selected = self.doc.objects.first().map(|o| o.id);
         self.history.clear();
     }
@@ -102,6 +114,11 @@ impl Workspace {
             "print" => self.print_open = true,
             "settings" => self.settings_open = true,
             "printer" => self.tab = Tab::Printer,
+            "resize" => self.resizing = self.selected,
+            "text" => {
+                self.selected = self.doc.objects.last().map(|o| o.id);
+                self.resizing = self.selected;
+            }
             _ => {}
         }
     }
@@ -417,7 +434,11 @@ impl Workspace {
             self.delete_selected();
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.selected = None;
+            if self.resizing.is_some() {
+                self.resizing = None;
+            } else {
+                self.selected = None;
+            }
         }
         if ctx.input(|i| i.key_pressed(Key::F)) {
             self.viewport.frame(&self.doc, plate.0);
@@ -573,6 +594,10 @@ impl Workspace {
                 icons::paint(ui.painter(), eye.shrink(4.0), if obj.visible { Icon::Eye } else { Icon::EyeOff }, eye_col);
                 if eye_resp.on_hover_text(if obj.visible { "Hide" } else { "Show" }).clicked() {
                     toggle = Some(obj.id);
+                } else if resp.double_clicked() {
+                    self.selected = Some(obj.id);
+                    self.resizing = Some(obj.id);
+                    self.tab = Tab::Object;
                 } else if resp.clicked() {
                     self.selected = Some(obj.id);
                     self.tab = Tab::Object;
@@ -589,12 +614,45 @@ impl Workspace {
 
     fn center(&mut self, ui: &mut Ui, settings: &Settings, p: &Palette, nuk: &Animator, plate: (f32, f32, f32)) {
         let rect = ui.max_rect();
-        let ev = self.viewport.show(ui, rect, &self.doc, self.selected, plate, p);
+        if self.resizing.is_some() && self.resizing != self.selected {
+            self.resizing = None;
+        }
+        let ev = self.viewport.show(ui, rect, &self.doc, self.selected, self.resizing, plate, p);
         if let Some(sel) = ev.select {
             self.selected = sel;
             if sel.is_some() {
                 self.tab = Tab::Object;
             }
+        }
+        if let Some(edit) = ev.edit {
+            self.selected = edit;
+            self.resizing = edit;
+            self.tab = Tab::Object;
+        }
+        if ev.resize_started {
+            self.change();
+            self.resize_origin = self.resizing.and_then(|id| self.doc.get(id).cloned());
+        }
+        if let (Some(r), Some(orig)) = (ev.resize, &self.resize_origin) {
+            if orig.id == r.id {
+                let resized = apply_resize(orig, &r);
+                if let Some(o) = self.doc.get_mut(r.id) {
+                    *o = resized;
+                }
+            }
+        }
+        if ev.resize_finished {
+            self.resize_origin = None;
+        }
+
+        // Resize mode banner.
+        if self.resizing.is_some() {
+            let text = "Resize mode · drag the dots · Esc when done";
+            let galley = ui.painter().layout_no_wrap(text.into(), theme::heavy(13.0), p.on_accent);
+            let r = Rect::from_min_size(pos2(rect.min.x + 12.0, rect.min.y + 12.0), galley.size() + vec2(24.0, 14.0));
+            ui.painter().rect_filled(r.translate(vec2(0.0, 2.0)), 255.0, p.accent_lip);
+            ui.painter().rect_filled(r, 255.0, p.accent);
+            ui.painter().galley(r.min + vec2(12.0, 7.0), galley, p.on_accent);
         }
         if ev.move_started {
             self.change();
@@ -692,7 +750,13 @@ impl Workspace {
         ui.label(RichText::new(obj.shape.label()).font(theme::regular(13.0)).color(p.secondary_label));
         ui.add_space(8.0);
 
-        section(ui, p, "SIZE");
+        if self.resizing == Some(id) {
+            ui.label(RichText::new("SIZE · RESIZE MODE").font(theme::heavy(12.0)).color(p.accent));
+            ui.label(RichText::new("Drag the dots on the shape, or type exact sizes here.").font(theme::regular(13.0)).color(p.secondary_label));
+            ui.add_space(2.0);
+        } else {
+            section(ui, p, "SIZE");
+        }
         let mm = |ui: &mut Ui, label: &str, v: &mut f32, min: f32| {
             row(ui, p, label, |ui| {
                 ui.add(egui::DragValue::new(v).speed(0.25).range(min..=2000.0).suffix(" mm").max_decimals(2));
@@ -741,6 +805,26 @@ impl Workspace {
                 });
                 mm(ui, "Height", height, 0.1);
                 segs(ui, p, segments);
+            }
+            Shape::Text { text, height, depth, spacing, font } => {
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .font(theme::bold(16.0))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Type your text"),
+                );
+                ui.add_space(4.0);
+                mm(ui, "Letter height", height, 1.0);
+                mm(ui, "Thickness", depth, 0.2);
+                row(ui, p, "Letter spacing", |ui| {
+                    ui.add(egui::DragValue::new(spacing).speed(0.05).range(-5.0..=50.0).suffix(" mm").max_decimals(2));
+                });
+                row(ui, p, "Style", |ui| {
+                    for f in TextFont::ALL.iter().rev() {
+                        ui.selectable_value(font, *f, f.label());
+                    }
+                });
             }
             Shape::Imported { mesh } => {
                 ui.label(RichText::new(format!("{} triangles", mesh.triangles.len())).font(theme::regular(14.0)).color(p.secondary_label));
@@ -1345,6 +1429,10 @@ fn shape_icon(painter: &egui::Painter, r: Rect, kind: ShapeKind, color: Color32)
             painter.add(EShape::closed_line(ellipse(c + vec2(0.0, s * 0.08), s * 0.62, s * 0.36), Stroke::new(s * 0.36, dark)));
             painter.add(EShape::closed_line(ellipse(c, s * 0.62, s * 0.36), Stroke::new(s * 0.34, color)));
         }
+        ShapeKind::Text => {
+            painter.text(c + vec2(1.5, 2.5), Align2::CENTER_CENTER, "Aa", theme::heavy(s * 1.25), dark);
+            painter.text(c, Align2::CENTER_CENTER, "Aa", theme::heavy(s * 1.25), color);
+        }
         ShapeKind::Wedge => {
             let a = c + vec2(-s * 0.8, s * 0.6);
             let b = c + vec2(s * 0.8, s * 0.6);
@@ -1353,4 +1441,57 @@ fn shape_icon(painter: &egui::Painter, r: Rect, kind: ShapeKind, color: Color32)
             painter.add(poly(vec![a, t, t + vec2(-s * 0.3, -s * 0.15), a + vec2(-s * 0.3, -s * 0.15)], light));
         }
     }
+}
+
+/// Resize `orig` as if one of its sides was dragged by `r.world_delta` mm.
+/// The opposite side stays where it is.
+fn apply_resize(orig: &crate::cad::document::Object, r: &Resize) -> crate::cad::document::Object {
+    let mut obj = orig.clone();
+    // Never shrink below 1 mm along the dragged axis.
+    let min_delta = -(r.extent - 1.0).max(0.0);
+    let d = (r.world_delta / r.scale).max(min_delta);
+    let grow = |v: f32| (r.extent + d) / r.extent.max(1e-4) * v;
+    let side = r.axis < 2;
+    match &mut obj.shape {
+        Shape::Box { size, radius } => {
+            size[r.axis] = (size[r.axis] + d).max(0.5);
+            *radius = radius.min(size.x.min(size.y).min(size.z) / 2.0);
+        }
+        Shape::Wedge { size } => size[r.axis] = (size[r.axis] + d).max(0.5),
+        Shape::Cylinder { radius, height, .. } => {
+            if side { *radius = (*radius + d / 2.0).max(0.25) } else { *height = (*height + d).max(0.5) }
+        }
+        Shape::Cone { bottom, top, height, .. } => {
+            if side {
+                *bottom = grow(*bottom).max(0.0);
+                *top = grow(*top).max(0.0);
+            } else {
+                *height = (*height + d).max(0.5);
+            }
+        }
+        Shape::Sphere { radius, .. } => *radius = (*radius + d / 2.0).max(0.25),
+        Shape::Torus { major, minor, .. } => {
+            if side { *major = (*major + d / 2.0).max(*minor + 0.1) } else { *minor = (*minor + d / 2.0).clamp(0.25, *major - 0.1) }
+        }
+        Shape::Tube { outer, inner, height, .. } => {
+            if side {
+                *outer = (*outer + d / 2.0).max(0.5);
+                *inner = (*inner + d / 2.0).clamp(0.0, *outer - 0.1);
+            } else {
+                *height = (*height + d).max(0.5);
+            }
+        }
+        Shape::Text { height, depth, .. } => {
+            if side { *height = grow(*height).max(1.0) } else { *depth = (*depth + d).max(0.2) }
+        }
+        Shape::Imported { .. } => {
+            obj.transform.scale[r.axis] = grow(obj.transform.scale[r.axis]).max(0.001);
+        }
+    }
+    // Sideways growth is centred, so slide by half to keep the far side put.
+    // Upward growth already keeps the bottom on the plate.
+    if side {
+        obj.transform.position += r.dir * (d * r.scale) / 2.0;
+    }
+    obj
 }
