@@ -28,4 +28,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Ad-hoc signature so macOS opens the locally built app without fuss.
+codesign --force --deep -s - "$APP"
 echo "Built $APP"
