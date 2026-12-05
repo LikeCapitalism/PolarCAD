@@ -4,30 +4,182 @@
 use super::mesh::Mesh;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Which font a text object uses. The two Nunito weights ship with the
+/// app; any font installed on the computer can be picked as well.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TextFont {
     #[default]
     Rounded,
     RoundedLight,
+    System { name: String, path: String, index: u32 },
 }
 
+const NUNITO_BOLD: &[u8] = include_bytes!("../../assets/fonts/Nunito-800.ttf");
+const NUNITO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Nunito-400.ttf");
+
 impl TextFont {
-    pub const ALL: [TextFont; 2] = [TextFont::Rounded, TextFont::RoundedLight];
-
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            TextFont::Rounded => "Bold",
-            TextFont::RoundedLight => "Regular",
+            TextFont::Rounded => "Nunito Bold".into(),
+            TextFont::RoundedLight => "Nunito Regular".into(),
+            TextFont::System { name, .. } => name.clone(),
         }
     }
 
-    fn data(self) -> &'static [u8] {
+    /// Run `f` with the parsed font. A system font that is missing on this
+    /// computer falls back to the built-in bold font.
+    fn with_face<R>(&self, f: impl Fn(&ttf_parser::Face) -> R) -> Option<R> {
+        let builtin = |data: &[u8]| ttf_parser::Face::parse(data, 0).ok().map(|face| f(&face));
         match self {
-            TextFont::Rounded => include_bytes!("../../assets/fonts/Nunito-800.ttf"),
-            TextFont::RoundedLight => include_bytes!("../../assets/fonts/Nunito-400.ttf"),
+            TextFont::Rounded => builtin(NUNITO_BOLD),
+            TextFont::RoundedLight => builtin(NUNITO_REGULAR),
+            TextFont::System { path, index, .. } => match font_file(path) {
+                Some(data) => match ttf_parser::Face::parse(&data, *index) {
+                    Ok(face) => Some(f(&face)),
+                    Err(_) => builtin(NUNITO_BOLD),
+                },
+                None => builtin(NUNITO_BOLD),
+            },
         }
     }
+}
+
+/// Font files stay in memory once read, since text is re-meshed often.
+fn font_file(path: &str) -> Option<Arc<Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap().get(path) {
+        return hit.clone();
+    }
+    let data = std::fs::read(path).ok().map(Arc::new);
+    cache.lock().unwrap().insert(path.to_owned(), data.clone());
+    data
+}
+
+#[derive(Clone, Debug)]
+pub struct SystemFont {
+    pub name: String,
+    pub path: String,
+    pub index: u32,
+}
+
+impl SystemFont {
+    pub fn to_text_font(&self) -> TextFont {
+        TextFont::System { name: self.name.clone(), path: self.path.clone(), index: self.index }
+    }
+}
+
+/// Fonts installed on this computer. The first call starts a scan in the
+/// background and returns None until it is done.
+pub fn system_fonts() -> Option<Arc<Vec<SystemFont>>> {
+    static LIST: OnceLock<Mutex<Option<Arc<Vec<SystemFont>>>>> = OnceLock::new();
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let list = LIST.get_or_init(Default::default);
+    STARTED.get_or_init(|| {
+        std::thread::spawn(|| {
+            let found = Arc::new(scan_fonts());
+            *LIST.get().unwrap().lock().unwrap() = Some(found);
+        });
+    });
+    list.lock().unwrap().clone()
+}
+
+fn font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push("/System/Library/Fonts".into());
+        dirs.push("/Library/Fonts".into());
+        if let Some(h) = &home {
+            dirs.push(h.join("Library/Fonts"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(w) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(w).join("Fonts"));
+        }
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(l).join("Microsoft/Windows/Fonts"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs.push("/usr/share/fonts".into());
+        dirs.push("/usr/local/share/fonts".into());
+        if let Some(h) = &home {
+            dirs.push(h.join(".local/share/fonts"));
+            dirs.push(h.join(".fonts"));
+        }
+    }
+    let _ = &home;
+    dirs
+}
+
+fn scan_fonts() -> Vec<SystemFont> {
+    let mut files = Vec::new();
+    let mut stack = font_dirs();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if matches!(
+                path.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).as_deref(),
+                Some("ttf" | "otf" | "ttc" | "otc")
+            ) {
+                files.push(path);
+            }
+        }
+    }
+    let mut out: Vec<SystemFont> = Vec::new();
+    for path in files {
+        let Ok(data) = std::fs::read(&path) else { continue };
+        let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+        for index in 0..count {
+            let Ok(face) = ttf_parser::Face::parse(&data, index) else { continue };
+            // Only fonts with real outlines can become 3D letters.
+            let Some(glyph) = face.glyph_index('A') else { continue };
+            if face.outline_glyph(glyph, &mut NullOutline).is_none() {
+                continue;
+            }
+            let Some(name) = font_name(&face) else { continue };
+            if name.starts_with('.') {
+                continue; // hidden system fonts
+            }
+            out.push(SystemFont { name, path: path.to_string_lossy().into_owned(), index });
+        }
+    }
+    out.sort_by_key(|f| f.name.to_lowercase());
+    out.dedup_by(|a, b| a.name == b.name);
+    out
+}
+
+fn font_name(face: &ttf_parser::Face) -> Option<String> {
+    let find = |id: u16| {
+        face.names()
+            .into_iter()
+            .filter(|n| n.name_id == id && n.is_unicode())
+            .find_map(|n| n.to_string())
+            .filter(|s| !s.trim().is_empty())
+    };
+    find(ttf_parser::name_id::FULL_NAME).or_else(|| find(ttf_parser::name_id::FAMILY))
+}
+
+struct NullOutline;
+
+impl ttf_parser::OutlineBuilder for NullOutline {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
 }
 
 /// Collects glyph outlines as flattened polygons.
@@ -115,8 +267,11 @@ fn contains(poly: &[Vec2], p: Vec2) -> bool {
 
 /// 2D outlines of `text`, `height` mm tall (capital letters), centred on
 /// the origin. Lines are split on newlines.
-pub fn outlines(text: &str, height: f32, spacing: f32, font: TextFont) -> Vec<Vec<Vec2>> {
-    let Ok(face) = ttf_parser::Face::parse(font.data(), 0) else { return Vec::new() };
+pub fn outlines(text: &str, height: f32, spacing: f32, font: &TextFont) -> Vec<Vec<Vec2>> {
+    font.with_face(|face| layout(face, text, height, spacing)).unwrap_or_default()
+}
+
+fn layout(face: &ttf_parser::Face, text: &str, height: f32, spacing: f32) -> Vec<Vec<Vec2>> {
     let cap = face.capital_height().map(|v| v as f32).unwrap_or(face.units_per_em() as f32 * 0.7);
     let scale = height / cap;
     let line_h = (face.ascender() - face.descender() + face.line_gap()) as f32 * scale;
@@ -162,7 +317,7 @@ pub fn outlines(text: &str, height: f32, spacing: f32, font: TextFont) -> Vec<Ve
 }
 
 /// Solid text standing on Z = 0, `depth` mm thick.
-pub fn mesh(text: &str, height: f32, depth: f32, spacing: f32, font: TextFont) -> Mesh {
+pub fn mesh(text: &str, height: f32, depth: f32, spacing: f32, font: &TextFont) -> Mesh {
     let contours = outlines(text, height, spacing, font);
     let n = contours.len();
     // Fonts wind outlines one way and holes the other. The biggest contour
@@ -258,7 +413,7 @@ mod tests {
 
     #[test]
     fn text_has_holes_and_size() {
-        let m = mesh("A8", 10.0, 2.0, 0.0, TextFont::Rounded);
+        let m = mesh("A8", 10.0, 2.0, 0.0, &TextFont::Rounded);
         assert!(!m.triangles.is_empty());
         let (lo, hi) = m.bounds().unwrap();
         assert!((hi.z - 2.0).abs() < 1e-4 && lo.z.abs() < 1e-4);
@@ -270,7 +425,7 @@ mod tests {
     #[test]
     fn tricky_text_is_closed() {
         use std::collections::HashMap;
-        let m = crate::cad::mesh::weld(mesh("AB8@%gQ&\nPolar", 10.0, 2.0, 0.5, TextFont::Rounded));
+        let m = crate::cad::mesh::weld(mesh("AB8@%gQ&\nPolar", 10.0, 2.0, 0.5, &TextFont::Rounded));
         let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
         for t in &m.triangles {
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -288,7 +443,25 @@ mod tests {
 
     #[test]
     fn empty_text_is_empty() {
-        assert!(mesh("", 10.0, 2.0, 0.0, TextFont::Rounded).triangles.is_empty());
-        assert!(mesh("   ", 10.0, 2.0, 0.0, TextFont::Rounded).triangles.is_empty());
+        assert!(mesh("", 10.0, 2.0, 0.0, &TextFont::Rounded).triangles.is_empty());
+        assert!(mesh("   ", 10.0, 2.0, 0.0, &TextFont::Rounded).triangles.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod system_font_tests {
+    use super::*;
+
+    /// Scans the fonts on this machine. Slow, so run with --ignored.
+    #[test]
+    #[ignore]
+    fn scan_and_mesh_system_fonts() {
+        let t = std::time::Instant::now();
+        let fonts = scan_fonts();
+        eprintln!("{} fonts in {:?}", fonts.len(), t.elapsed());
+        for f in fonts.iter().take(400).step_by(20) {
+            let m = mesh("Ag8", 10.0, 2.0, 0.0, &f.to_text_font());
+            eprintln!("{:40} {} triangles", f.name, m.triangles.len());
+        }
     }
 }

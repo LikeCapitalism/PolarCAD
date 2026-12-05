@@ -62,6 +62,7 @@ pub struct Workspace {
     settings_open: bool,
     printer_form: PrinterConfig,
     window_title: String,
+    font_search: String,
 }
 
 impl Workspace {
@@ -86,6 +87,7 @@ impl Workspace {
             settings_open: false,
             printer_form: settings.printer.clone(),
             window_title: String::new(),
+            font_search: String::new(),
         }
     }
 
@@ -750,6 +752,21 @@ impl Workspace {
         ui.label(RichText::new(obj.shape.label()).font(theme::regular(13.0)).color(p.secondary_label));
         ui.add_space(8.0);
 
+        // Text gets its own section above the sizes: what it says and the font.
+        if let Shape::Text { text, font, .. } = &mut obj.shape {
+            section(ui, p, "TEXT");
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(theme::bold(16.0))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Type your text"),
+            );
+            ui.add_space(6.0);
+            font_picker(ui, p, font, &mut self.font_search);
+            ui.add_space(12.0);
+        }
+
         if self.resizing == Some(id) {
             ui.label(RichText::new("SIZE · RESIZE MODE").font(theme::heavy(12.0)).color(p.accent));
             ui.label(RichText::new("Drag the dots on the shape, or type exact sizes here.").font(theme::regular(13.0)).color(p.secondary_label));
@@ -806,24 +823,11 @@ impl Workspace {
                 mm(ui, "Height", height, 0.1);
                 segs(ui, p, segments);
             }
-            Shape::Text { text, height, depth, spacing, font } => {
-                ui.add(
-                    egui::TextEdit::multiline(text)
-                        .font(theme::bold(16.0))
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Type your text"),
-                );
-                ui.add_space(4.0);
+            Shape::Text { height, depth, spacing, .. } => {
                 mm(ui, "Letter height", height, 1.0);
                 mm(ui, "Thickness", depth, 0.2);
                 row(ui, p, "Letter spacing", |ui| {
                     ui.add(egui::DragValue::new(spacing).speed(0.05).range(-5.0..=50.0).suffix(" mm").max_decimals(2));
-                });
-                row(ui, p, "Style", |ui| {
-                    for f in TextFont::ALL.iter().rev() {
-                        ui.selectable_value(font, *f, f.label());
-                    }
                 });
             }
             Shape::Imported { mesh } => {
@@ -1494,4 +1498,60 @@ fn apply_resize(orig: &crate::cad::document::Object, r: &Resize) -> crate::cad::
         obj.transform.position += r.dir * (d * r.scale) / 2.0;
     }
     obj
+}
+
+/// A button showing the current font that opens a searchable list of the
+/// built-in fonts and every font installed on this computer.
+fn font_picker(ui: &mut Ui, p: &Palette, font: &mut TextFont, search: &mut String) {
+    let button = chunky(&format!("Font: {}", font.label())).small().outline().show(ui, p);
+    let id = ui.make_persistent_id("font-picker");
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+        search.clear();
+    }
+    egui::popup::popup_below_widget(ui, id, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+        ui.set_width(button.rect.width() - 12.0);
+        ui.add(
+            egui::TextEdit::singleline(search)
+                .hint_text("Search fonts")
+                .desired_width(f32::INFINITY),
+        )
+        .request_focus();
+        ui.add_space(4.0);
+        let needle = search.to_lowercase();
+        let mut chosen = None;
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for builtin in [TextFont::Rounded, TextFont::RoundedLight] {
+                let label = format!("{} (built in)", builtin.label());
+                if (needle.is_empty() || label.to_lowercase().contains(&needle))
+                    && ui.selectable_label(*font == builtin, label).clicked()
+                {
+                    chosen = Some(builtin.clone());
+                }
+            }
+            match crate::cad::text::system_fonts() {
+                None => {
+                    ui.label(RichText::new("Finding fonts on this computer…").font(theme::regular(13.0)).color(p.secondary_label));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Some(list) => {
+                    let mut shown = 0;
+                    for f in list.iter().filter(|f| needle.is_empty() || f.name.to_lowercase().contains(&needle)) {
+                        let tf = f.to_text_font();
+                        if ui.selectable_label(*font == tf, &f.name).clicked() {
+                            chosen = Some(tf);
+                        }
+                        shown += 1;
+                    }
+                    if shown == 0 && !needle.is_empty() {
+                        ui.label(RichText::new("No font matches.").font(theme::regular(13.0)).color(p.secondary_label));
+                    }
+                }
+            }
+        });
+        if let Some(f) = chosen {
+            *font = f;
+            ui.memory_mut(|m| m.close_popup());
+        }
+    });
 }

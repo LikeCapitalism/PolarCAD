@@ -167,7 +167,7 @@ impl Shape {
             Shape::Torus { major, minor, segments } => torus(*major, *minor, *segments),
             Shape::Wedge { size } => wedge(*size),
             Shape::Tube { outer, inner, height, segments } => tube(*outer, *inner, *height, *segments),
-            Shape::Text { text, height, depth, spacing, font } => super::text::mesh(text, *height, *depth, *spacing, *font),
+            Shape::Text { text, height, depth, spacing, font } => super::text::mesh(text, *height, *depth, *spacing, font),
             Shape::Imported { mesh } => Mesh {
                 positions: mesh.positions.iter().map(|p| Vec3::from_array(*p)).collect(),
                 triangles: mesh.triangles.clone(),
